@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sistema de Control de Trabajos y Facturación</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @keyframes spin { to { transform: rotate(360deg); } }
+        .animate-spin { animation: spin 1s linear infinite; }
+    </style>
+</head>
+<body class="bg-gray-50">
+    <div id="app"></div>
+<script>
+    // CONFIGURACIÓN - Pega aquí tu URL de Google Apps Script
+    let GOOGLE_SCRIPT_URL = '';
+
+    const ESTADOS = {
+        COTIZACION_SOLICITADA: 'Cotización Solicitada',
+        COTIZACION_ENVIADA: 'Cotización Enviada',
+        APROBADO: 'Aprobado',
+        EN_PRODUCCION: 'En Producción',
+        EN_INSTALACION: 'En Instalación',
+        PENDIENTE_FACTURAR: 'Pendiente Facturar',
+        FACTURADO: 'Facturado',
+        NO_REALIZADO: 'No Realizado'
+    };
+
+    const MOTIVOS_NO_REALIZADO = [
+        'Cliente canceló', 'Precio no aceptado', 'Perdido ante competencia',
+        'Cliente no respondió', 'Proyecto pospuesto', 'Otro'
+    ];
+
+    let trabajos = [];
+    let vistaActual = 'lista';
+    let trabajoEditando = null;
+    let coordinadores = ['Coordinador 1', 'Coordinador 2', 'Coordinador 3'];
+
+    document.addEventListener('DOMContentLoaded', () => {
+        const urlGuardada = localStorage.getItem('googleScriptUrl');
+        if (urlGuardada) {
+            GOOGLE_SCRIPT_URL = urlGuardada;
+            cargarDatos();
+        } else {
+            mostrarConfiguracion();
+        }
+    });
+
+    async function cargarDatos() {
+        if (!GOOGLE_SCRIPT_URL) {
+            trabajos = obtenerDatosDemo();
+            renderizar();
+            return;
+        }
+
+        try {
+            mostrarCargando(true);
+            const response = await fetch(`${GOOGLE_SCRIPT_URL}?action=getAll&t=${Date.now()}`);
+            const data = await response.json();
+            trabajos = data.trabajos || [];
+            mostrarMensaje('✅ Datos actualizados', 'success');
+        } catch (error) {
+            console.error('Error al cargar:', error);
+            mostrarMensaje('⚠️ Error al cargar datos. Usando modo demostración.', 'warning');
+            trabajos = obtenerDatosDemo();
+        } finally {
+            mostrarCargando(false);
+            renderizar();
+        }
+    }
+
+    async function guardarTrabajo(trabajo) {
+        trabajo.id = trabajo.id || Date.now().toString();
+        trabajo.ultimaActualizacion = new Date().toISOString();
+
+        if (!GOOGLE_SCRIPT_URL) {
+            const index = trabajos.findIndex(t => t.id === trabajo.id);
+            if (index >= 0) trabajos[index] = trabajo;
+            else trabajos.push(trabajo);
+            mostrarMensaje('✅ Guardado (modo demostración)', 'info');
+            renderizar();
+            return;
+        }
+
+        try {
+            mostrarCargando(true);
+            const action = trabajos.find(t => t.id === trabajo.id) ? 'update' : 'create';
+            
+            await fetch(GOOGLE_SCRIPT_URL, {
+                method: 'POST',
+                body: JSON.stringify({ action, data: trabajo })
+            });
+
+            mostrarMensaje('✅ Trabajo guardado exitosamente', 'success');
+            await cargarDatos();
+        } catch (error) {
+            console.error('Error al guardar:', error);
+            mostrarMensaje('⚠️ Error al guardar', 'error');
+        } finally {
+            mostrarCargando(false);
+        }
+    }
+
+    function obtenerDatosDemo() {
+        return [
+            {
+                id: '1',
+                cliente: 'Empresa ABC',
+                descripcion: 'Instalación de sistema de seguridad',
+                coordinador: 'Coordinador 1',
+                fechaSolicitud: '2025-01-05',
+                fechaCotizacion: '2025-01-08',
+                estado: ESTADOS.EN_PRODUCCION,
+                valorCotizado: '5000',
+                notas: 'Cliente solicita instalación urgente'
+            },
+            {
+                id: '2',
+                cliente: 'Corporación XYZ',
+                descripcion: 'Mantenimiento preventivo',
+                coordinador: 'Coordinador 2',
+                fechaSolicitud: '2024-12-10',
+                estado: ESTADOS.COTIZACION_ENVIADA,
+                valorCotizado: '3500'
+            }
+        ];
+    }
+
+    function calcularEstadisticas() {
+        const facturados = trabajos.filter(t => t.estado === ESTADOS.FACTURADO).length;
+        const pendientes = trabajos.filter(t => 
+            t.estado !== ESTADOS.FACTURADO && t.estado !== ESTADOS.NO_REALIZADO
+        ).length;
+        const totalCotizado = trabajos.reduce((sum, t) => sum + (parseFloat(t.valorCotizado) || 0), 0);
+        const totalFacturado = trabajos.reduce((sum, t) => sum + (parseFloat(t.valorFacturado) || 0), 0);
+
+        return { total: trabajos.length, facturados, pendientes, totalCotizado, totalFacturado };
+    }
+
+    function calcularDias(fecha) {
+        if (!fecha) return null;
+        const diff = new Date() - new Date(fecha);
+        return Math.floor(diff / (1000 * 60 * 60 * 24));
+    }
+
+    function getColorEstado(estado) {
+        const colores = {
+            [ESTADOS.FACTURADO]: 'bg-green-100 text-green-800',
+            [ESTADOS.PENDIENTE_FACTURAR]: 'bg-yellow-100 text-yellow-800',
+            [ESTADOS.EN_PRODUCCION]: 'bg-blue-100 text-blue-800',
+            [ESTADOS.EN_INSTALACION]: 'bg-purple-100 text-purple-800',
+            [ESTADOS.NO_REALIZADO]: 'bg-red-100 text-red-800',
+            [ESTADOS.APROBADO]: 'bg-indigo-100 text-indigo-800'
+        };
+        return colores[estado] || 'bg-gray-100 text-gray-800';
+    }
+
+    function exportarExcel() {
+        const csv = [
+            ['Cliente', 'Descripción', 'Coordinador', 'Estado', 'Fecha Solicitud', 'Valor Cotizado', 'Días'].join(','),
+            ...trabajos.map(t => [
+                `"${t.cliente}"`,
+                `"${t.descripcion}"`,
+                `"${t.coordinador}"`,
+                `"${t.estado}"`,
+                t.fechaSolicitud,
+                t.valorCotizado || 0,
+                calcularDias(t.fechaSolicitud) || 0
+            ].join(','))
+        ].join('\n');
+
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `reporte_${new Date().toISOString().split('T')[0]}.csv`;
+        a.click();
+    }
+
+    function mostrarMensaje(texto, tipo = 'info') {
+        const colores = {
+            success: 'bg-green-50 border-green-200 text-green-800',
+            error: 'bg-red-50 border-red-200 text-red-800',
+            warning: 'bg-yellow-50 border-yellow-200 text-yellow-800',
+            info: 'bg-blue-50 border-blue-200 text-blue-800'
+        };
+
+        const div = document.createElement('div');
+        div.className = `fixed top-4 right-4 ${colores[tipo]} border px-6 py-3 rounded-lg shadow-lg z-50`;
+        div.textContent = texto;
+        document.body.appendChild(div);
+        setTimeout(() => div.remove(), 3000);
+    }
+
+    function mostrarCargando(mostrar) {
+        const loader = document.getElementById('loader');
+        if (loader) loader.style.display = mostrar ? 'flex' : 'none';
+    }
+
+    function mostrarConfiguracion() {
+        vistaActual = 'config';
+        renderizar();
+    }
+
+    function guardarConfiguracion() {
+        const input = document.getElementById('urlInput');
+        if (input && input.value) {
+            GOOGLE_SCRIPT_URL = input.value.trim();
+            localStorage.setItem('googleScriptUrl', GOOGLE_SCRIPT_URL);
+            mostrarMensaje('✅ Configuración guardada', 'success');
+            vistaActual = 'lista';
+            cargarDatos();
+        }
+    }
+
+    function mostrarFormulario(trabajo = null) {
+        trabajoEditando = trabajo;
+        vistaActual = 'formulario';
+        renderizar();
+    }
+
+    function submitFormulario(e) {
+        e.preventDefault();
+        const form = e.target;
+        const trabajo = {
+            id: trabajoEditando?.id,
+            cliente: form.cliente.value,
+            descripcion: form.descripcion.value,
+            coordinador: form.coordinador.value,
+            fechaSolicitud: form.fechaSolicitud.value,
+            fechaCotizacion: form.fechaCotizacion.value || '',
+            fechaAprobacion: form.fechaAprobacion.value || '',
+            fechaProduccion: form.fechaProduccion.value || '',
+            fechaInstalacion: form.fechaInstalacion.value || '',
+            fechaFacturacion: form.fechaFacturacion.value || '',
+            estado: form.estado.value,
+            valorCotizado: form.valorCotizado.value || '',
+            valorFacturado: form.valorFacturado.value || '',
+            motivoNoRealizado: form.motivoNoRealizado?.value || '',
+            notas: form.notas.value || ''
+        };
+        guardarTrabajo(trabajo);
+        vistaActual = 'lista';
+    }
+
+    function renderizar() {
+        const app = document.getElementById('app');
+        
+        if (vistaActual === 'config') {
+            app.innerHTML = renderConfiguracion();
+        } else if (vistaActual === 'formulario') {
+            app.innerHTML = renderFormulario();
+        } else {
+            app.innerHTML = renderLista();
+        }
+    }
+
+    function renderConfiguracion() {
+        return `
+            <div class="min-h-screen p-6">
+                <div class="max-w-4xl mx-auto bg-white rounded-lg shadow-lg p-8">
+                    <h2 class="text-2xl font-bold text-gray-800 mb-6">⚙️ Configuración Google Sheets</h2>
+                    
+                    <div class="space-y-6">
+                        <div class="bg-blue-50 border-l-4 border-blue-500 p-4 rounded">
+                            <h3 class="font-semibold text-blue-900 mb-2">📋 Instrucciones</h3>
+                            <p class="text-sm text-blue-800">Ya debes tener tu Google Sheet configurado con Apps Script.</p>
+                        </div>
+
+                        <div class="bg-orange-50 border-l-4 border-orange-500 p-4 rounded">
+                            <h3 class="font-semibold text-orange-900 mb-2">🔗 Conectar</h3>
+                            <input type="text" id="urlInput" placeholder="Pega aquí la URL de Google Apps Script" 
+                                   value="${GOOGLE_SCRIPT_URL}"
+                                   class="w-full px-3 py-2 border border-gray-300 rounded-md mb-3">
+                            <button onclick="guardarConfiguracion()" 
+                                    class="w-full bg-orange-600 text-white px-4 py-2 rounded-md hover:bg-orange-700">
+                                Conectar y Comenzar
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        `;
+    }
+
+    function renderFormulario() {
+        const t = trabajoEditando || {};
+        return `
+            <div class="min-h-screen p-6">
+                <div class="max-w-4xl mx-auto bg-white rounded-lg shadow-lg p-8">
+                    <div class="flex justify-between items-center mb-6">
+                        <h2 class="text-2xl font-bold">${t.id ? 'Editar' : 'Nuevo'} Trabajo</h2>
+                        <button onclick="vistaActual='lista'; renderizar()" class="text-gray-500 hover:text-gray-700 text-2xl">✕</button>
+                    </div>
+                    
+                    <form onsubmit="submitFormulario(event)" class="grid md:grid-cols-2 gap-4">
+                        <div>
+                            <label class="block text-sm font-medium mb-1">Cliente *</label>
+                            <input type="text" name="cliente" value="${t.cliente || ''}" required 
+                                   class="w-full px-3 py-2 border rounded-md">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium mb-1">Coordinador *</label>
+                            <select name="coordinador" required class="w-full px-3 py-2 border rounded-md">
+                                <option value="">Seleccionar...</option>
+                                ${coordinadores.map(c => `<option value="${c}" ${t.coordinador === c ? 'selected' : ''}>${c}</option>`).join('')}
+                            </select>
+                        </div>
+                        <div class="md:col-span-2">
+                            <label class="block text-sm font-medium mb-1">Descripción *</label>
+                            <textarea name="descripcion" required rows="2" 
+                                      class="w-full px-3 py-2 border rounded-md">${t.descripcion || ''}</textarea>
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium mb-1">Estado *</label>
+                            <select name="estado" class="w-full px-3 py-2 border rounded-md">
+                                ${Object.values(ESTADOS).map(e => `<option value="${e}" ${t.estado === e ? 'selected' : ''}>${e}</option>`).join('')}
+                            </select>
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium mb-1">Fecha Solicitud *</label>
+                            <input type="date" name="fechaSolicitud" value="${t.fechaSolicitud || new Date().toISOString().split('T')[0]}" required class="w-full px-3 py-2 border rounded-md">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium mb-1">Fecha Cotización</label>
+                            <input type="date" name="fechaCotizacion" value="${t.fechaCotizacion || ''}" class="w-full px-3 py-2 border rounded-md">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium mb-1">Fecha Aprobación</label>
+                            <input type="date" name="fechaAprobacion" value="${t.fechaAprobacion || ''}" class="w-full px-3 py-2 border rounded-md">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium mb-1">Fecha Producción</label>
+                            <input type="date" name="fechaProduccion" value="${t.fechaProduccion || ''}" class="w-full px-3 py-2 border rounded-md">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium mb-1">Fecha Instalación</label>
+                            <input type="date" name="fechaInstalacion" value="${t.fechaInstalacion || ''}" class="w-full px-3 py-2 border rounded-md">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium mb-1">Fecha Facturación</label>
+                            <input type="date" name="fechaFacturacion" value="${t.fechaFacturacion || ''}" class="w-full px-3 py-2 border rounded-md">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium mb-1">Valor Cotizado ($)</label>
+                            <input type="number" step="0.01" name="valorCotizado" value="${t.valorCotizado || ''}" class="w-full px-3 py-2 border rounded-md">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium mb-1">Valor Facturado ($)</label>
+                            <input type="number" step="0.01" name="valorFacturado" value="${t.valorFacturado || ''}" class="w-full px-3 py-2 border rounded-md">
+                        </div>
+                        <div class="md:col-span-2">
+                            <label class="block text-sm font-medium mb-1">Notas</label>
+                            <textarea name="notas" rows="2" class="w-full px-3 py-2 border rounded-md">${t.notas || ''}</textarea>
+                        </div>
+                        <div class="md:col-span-2 flex gap-3">
+                            <button type="submit" class="flex-1 bg-blue-600 text-white px-4 py-2 rounded-md hover:bg-blue-700">
+                                Guardar
+                            </button>
+                            <button type="button" onclick="vistaActual='lista'; renderizar()" 
+                                    class="px-6 py-2 border rounded-md hover:bg-gray-50">
+                                Cancelar
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        `;
+    }
+
+    function renderLista() {
+        const stats = calcularEstadisticas();
+        const alertas = trabajos.filter(t => {
+            const dias = calcularDias(t.fechaSolicitud);
+            return dias > 30 && t.estado !== ESTADOS.FACTURADO && t.estado !== ESTADOS.NO_REALIZADO;
+        });
+
+        return `
+            <div id="loader" style="display:none" class="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
+                <div class="bg-white p-6 rounded-lg">
+                    <div class="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600 mx-auto"></div>
+                    <p class="mt-4 text-gray-700">Cargando...</p>
+                </div>
+            </div>
+
+            <div class="min-h-screen p-6">
+                <div class="max-w-7xl mx-auto">
+                    <div class="bg-white rounded-lg shadow-md p-6 mb-6">
+                        <div class="flex justify-between items-center mb-4">
+                            <div>
+                                <h1 class="text-3xl font-bold text-gray-800">Sistema de Control de Trabajos</h1>
+                                <p class="text-gray-600">Gestión de cotizaciones y facturación en tiempo real</p>
+                            </div>
+                            <div class="flex gap-2">
+                                <button onclick="mostrarConfiguracion()" class="bg-gray-600 text-white px-4 py-2 rounded-md hover:bg-gray-700">
+                                    ⚙️ Config
+                                </button>
+                                ${GOOGLE_SCRIPT_URL ? `
+                                    <button onclick="cargarDatos()" class="bg-green-600 text-white px-4 py-2 rounded-md hover:bg-green-700">
+                                        🔄 Actualizar
+                                    </button>
+                                ` : ''}
+                                <button onclick="mostrarFormulario()" class="bg-blue-600 text-white px-4 py-2 rounded-md hover:bg-blue-700">
+                                    ➕ Nuevo
+                                </button>
+                            </div>
+                        </div>
+
+                        <div class="grid grid-cols-2 md:grid-cols-5 gap-4">
+                            <div class="bg-blue-50 p-4 rounded-lg">
+                                <p class="text-sm text-gray-600">Total</p>
+                                <p class="text-2xl font-bold text-blue-600">${stats.total}</p>
+                            </div>
+                            <div class="bg-green-50 p-4 rounded-lg">
+                                <p class="text-sm text-gray-600">Facturados</p>
+                                <p class="text-2xl font-bold text-green-600">${stats.facturados}</p>
+                            </div>
+                            <div class="bg-yellow-50 p-4 rounded-lg">
+                                <p class="text-sm text-gray-600">Pendientes</p>
+                                <p class="text-2xl font-bold text-yellow-600">${stats.pendientes}</p>
+                            </div>
+                            <div class="bg-purple-50 p-4 rounded-lg">
+                                <p class="text-sm text-gray-600">Total Cotizado</p>
+                                <p class="text-xl font-bold text-purple-700">$${stats.totalCotizado.toFixed(2)}</p>
+                            </div>
+                            <div class="bg-indigo-50 p-4 rounded-lg">
+                                <p class="text-sm text-gray-600">Total Facturado</p>
+                                <p class="text-xl font-bold text-indigo-700">$${stats.totalFacturado.toFixed(2)}</p>
+                            </div>
+                        </div>
+                    </div>
+
+                    ${alertas.length > 0 ? `
+                        <div class="bg-red-50 border-l-4 border-red-500 p-4 rounded mb-6">
+                            <h3 class="font-semibold text-red-800 mb-2">⚠️ Trabajos con más de 30 días sin facturar</h3>
+                            <ul class="text-sm text-red-700 space-y-1">
+                                ${alertas.map(t => `
+                                    <li>• ${t.cliente} - ${t.descripcion} (${calcularDias(t.fechaSolicitud)} días)</li>
+                                `).join('')}
+                            </ul>
+                        </div>
+                    ` : ''}
+
+                    <div class="bg-white rounded-lg shadow-md p-4 mb-6 flex justify-end">
+                        <button onclick="exportarExcel()" class="bg-green-600 text-white px-4 py-2 rounded-md hover:bg-green-700">
+                            📥 Exportar Excel
+                        </button>
+                    </div>
+
+                    <div class="bg-white rounded-lg shadow-md overflow-hidden">
+                        <div class="overflow-x-auto">
+                            <table class="w-full">
+                                <thead class="bg-gray-50 border-b">
+                                    <tr>
+                                        <th class="px-4 py-3 text-left text-sm font-semibold">Cliente</th>
+                                        <th class="px-4 py-3 text-left text-sm font-semibold">Descripción</th>
+                                        <th class="px-4 py-3 text-left text-sm font-semibold">Coordinador</th>
+                                        <th class="px-4 py-3 text-left text-sm font-semibold">Estado</th>
+                                        <th class="px-4 py-3 text-left text-sm font-semibold">Días</th>
+                                        <th class="px-4 py-3 text-left text-sm font-semibold">Valor</th>
+                                        <th class="px-4 py-3 text-center text-sm font-semibold">Acciones</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y">
+                                    ${trabajos.length === 0 ? `
+                                        <tr><td colspan="7" class="px-4 py-8 text-center text-gray-500">
+                                            No hay trabajos registrados. Haz clic en "Nuevo" para comenzar.
+                                        </td></tr>
+                                    ` : trabajos.map(t => {
+                                        const dias = calcularDias(t.fechaSolicitud);
+                                        const alerta = dias > 30 && t.estado !== ESTADOS.FACTURADO;
+                                        return `
+                                            <tr class="hover:bg-gray-50">
+                                                <td class="px-4 py-3 text-sm font-medium">${t.cliente}</td>
+                                                <td class="px-4 py-3 text-sm text-gray-600">${t.descripcion}</td>
+                                                <td class="px-4 py-3 text-sm">${t.coordinador}</td>
+                                                <td class="px-4 py-3">
+                                                    <span class="px-2 py-1 text-xs rounded-full ${getColorEstado(t.estado)}">
+                                                        ${t.estado}
+                                                    </span>
+                                                </td>
+                                                <td class="px-4 py-3 text-sm ${alerta ? 'text-red-600 font-semibold' : ''}">
+                                                    ${alerta ? '⚠️ ' : ''}${dias || 0} días
+                                                </td>
+                                                <td class="px-4 py-3 text-sm font-medium">$${parseFloat(t.valorCotizado || 0).toFixed(2)}</td>
+                                                <td class="px-4 py-3 text-center">
+                                                    <button onclick='mostrarFormulario(${JSON.stringify(t).replace(/'/g, "&#39;")})' 
+                                                            class="text-blue-600 hover:text-blue-800">
+                                                        ✏️
+                                                    </button>
+                                                </td>
+                                            </tr>
+                                        `;
+                                    }).join('')}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        `;
+    }
+</script>
+</body>
+</html>
